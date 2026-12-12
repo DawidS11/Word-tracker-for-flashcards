@@ -3,12 +3,14 @@
 Transcribes everything your Mac plays (system audio output) and tracks word stats.
  
   catap (Core Audio tap) --buffers--> this script --> faster-whisper --> words
-  words --> sliding window of N words
-            map 1 (counts):   word -> int      (incremented for the window's center word)
-            map 2 (contexts): word -> string   (the window text, saved once count > M)
-            ignored set:      set of words     (removed and skipped once count > MAX)
+  words --> lemmatized & checked against Zipf frequency range (wordfreq)
+        --> sliding window of N words
+            map 1 (counts):   lemma -> int     (incremented for the window's center word)
+            map 2 (contexts): lemma -> string  (original window text, saved once count > M)
+            ignored set:      set of lemmas    (skipped if out of Zipf range or count > MAX)
  
-Requires macOS 14.2+, Python 3.11+, and:  pip install catap faster-whisper numpy scipy
+Requires macOS 14.2+, Python 3.11+, and:
+  pip install catap faster-whisper numpy scipy simplemma wordfreq
 """
 import argparse
 import json
@@ -24,9 +26,11 @@ from collections import defaultdict, deque
 from datetime import datetime
  
 import numpy as np
+import simplemma
 from catap import record_system_audio
 from faster_whisper import WhisperModel
 from scipy.signal import resample_poly
+from wordfreq import zipf_frequency
  
 WHISPER_RATE = 16000
 CHUNK_SECONDS = 30.0   # audio collected before each transcription
@@ -37,34 +41,57 @@ MIN_RMS = 0.002       # chunks quieter than this are treated as silence and skip
 # Sliding window + the two hash maps + ignored set
 # --------------------------------------------------------------------------- #
 class WordWindow:
-    def __init__(self, n, m, max_occurrences):
+    def __init__(self, n, m, max_occurrences, lang="es", zipf_range=None):
         self.n = n                                  # window size
         self.m = m                                  # min threshold for context
         self.max_occurrences = max_occurrences      # max threshold before removal
-        self.window = deque(maxlen=n)               # current_words
-        self.counts = defaultdict(int)              # map 1: str -> int
-        self.contexts = {}                          # map 2: str -> str
-        self.ignored = set()                        # words exceeding max_occurrences
+        self.lang = lang                            # language code for lemmatization/wordfreq
+        self.zipf_range = zipf_range                # (min_zipf, max_zipf) or None
+        self.window = deque(maxlen=n)               # stores (raw_word, lemma) tuples
+        self.counts = defaultdict(int)              # map 1: lemma -> int
+        self.contexts = {}                          # map 2: lemma -> str
+        self.ignored = set()                        # lemmas exceeding max_occurrences or out of Zipf range
  
-    def push(self, word):
-        self.window.append(word)
+    def _to_lemma(self, word):
+        if self.lang and self.lang != "auto":
+            try:
+                return simplemma.lemmatize(word, lang=self.lang).lower()
+            except ValueError:
+                pass
+        return word
+ 
+    def _is_in_zipf_range(self, lemma):
+        if self.zipf_range is None or not self.lang or self.lang == "auto":
+            return True
+        min_z, max_z = self.zipf_range
+        freq = zipf_frequency(lemma, self.lang)
+        return min_z <= freq <= max_z
+ 
+    def push(self, raw_word):
+        lemma = self._to_lemma(raw_word)
+        self.window.append((raw_word, lemma))
         if len(self.window) < self.n:
             return                                  # wait until the window is full
  
-        center = self.window[self.n // 2]           # current_words[N/2]
-        if center in self.ignored:
+        _, center_lemma = self.window[self.n // 2]
+        if center_lemma in self.ignored:
             return
  
-        self.counts[center] += 1
- 
-        if self.counts[center] > self.max_occurrences:
-            del self.counts[center]
-            self.contexts.pop(center, None)
-            self.ignored.add(center)
+        if not self._is_in_zipf_range(center_lemma):
+            self.ignored.add(center_lemma)
             return
  
-        if self.counts[center] > self.m:
-            self.contexts[center] = " ".join(self.window)   # always keep the latest
+        self.counts[center_lemma] += 1
+ 
+        if self.counts[center_lemma] > self.max_occurrences:
+            del self.counts[center_lemma]
+            self.contexts.pop(center_lemma, None)
+            self.ignored.add(center_lemma)
+            return
+ 
+        if self.counts[center_lemma] > self.m:
+            # Keep original spoken words in the context snippet for natural reading
+            self.contexts[center_lemma] = " ".join(w for w, _ in self.window)
  
     def save(self, path, meta=None):
         tmp = path + ".tmp"                         # atomic write: never leaves a half file
@@ -86,14 +113,16 @@ class WordWindow:
             return
         self.ignored.update(data.get("ignored", []))
         for word, count in data.get("counts", {}).items():
-            if word not in self.ignored:
-                if count > self.max_occurrences:
-                    self.ignored.add(word)
+            lemma = self._to_lemma(word)
+            if lemma not in self.ignored:
+                if count > self.max_occurrences or not self._is_in_zipf_range(lemma):
+                    self.ignored.add(lemma)
                 else:
-                    self.counts[word] = count
+                    self.counts[lemma] += count
         for word, ctx in data.get("contexts", {}).items():
-            if word not in self.ignored:
-                self.contexts[word] = ctx
+            lemma = self._to_lemma(word)
+            if lemma not in self.ignored and lemma in self.counts:
+                self.contexts[lemma] = ctx
  
  
 def tokenize(text):
@@ -164,6 +193,8 @@ def main():
                    help="minimum times a word must appear before saving its context")
     p.add_argument("--max-occurrences", type=int, default=5,
                    help="remove and ignore words exceeding this count")
+    p.add_argument("--zipf-range", type=float, nargs=2, metavar=("MIN", "MAX"),
+                   help="keep only words whose Zipf frequency falls within [MIN, MAX] (0-8 scale, e.g. 1.5 4.0 for C1+)")
     p.add_argument("--model", default="small",
                    help="whisper model: tiny, base, small, medium (add .en for English-only)")
     p.add_argument("--language", default="es",
@@ -178,8 +209,19 @@ def main():
         sys.exit("--context-words must be at least 1")
     if args.max_occurrences < 1:
         sys.exit("--max-occurrences must be at least 1")
+    if args.zipf_range is not None:
+        if args.zipf_range[0] > args.zipf_range[1]:
+            sys.exit("--zipf-range MIN must be less than or equal to MAX")
+        if args.language == "auto":
+            sys.exit("--zipf-range requires a specific --language (cannot be 'auto')")
  
-    tracker = WordWindow(args.context_words, args.min_occurrences, args.max_occurrences)
+    tracker = WordWindow(
+        args.context_words,
+        args.min_occurrences,
+        args.max_occurrences,
+        lang=args.language,
+        zipf_range=tuple(args.zipf_range) if args.zipf_range else None,
+    )
     if args.resume:
         tracker.load(args.resume)           # every session otherwise starts empty
  
@@ -225,6 +267,7 @@ def main():
         "context_words": args.context_words,
         "min_occurrences": args.min_occurrences,
         "max_occurrences": args.max_occurrences,
+        "zipf_range": list(args.zipf_range) if args.zipf_range else None,
         "resumed_from": args.resume,
     }
  
@@ -305,4 +348,55 @@ def main():
             try:
                 item = q.get(timeout=0.5)
             except queue.Empty:
-                if getattr(session, "capture_failed",
+                if getattr(session, "capture_failed", False):
+                    print("Capture failed (device change, sleep/wake, or overflow). "
+                          "Restart the script.", file=sys.stderr)
+                    break
+                continue
+            if item is None:
+                break
+ 
+            rate, samples = item
+            pieces.append(samples)
+            buffered += len(samples)
+            if buffered >= int(rate * CHUNK_SECONDS):
+                process(np.concatenate(pieces), rate)
+                pieces, buffered = [], 0
+ 
+        # Leaving the loop: stop capturing, collect what was already delivered,
+        # and transcribe whatever is left even though it is shorter than a full chunk.
+        stop_capture()
+        while True:
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                break
+            rate, samples = item
+            pieces.append(samples)
+            buffered += len(samples)
+        if rate and buffered >= int(rate * min_flush_seconds):
+            print(f"Transcribing the last {buffered / rate:.0f}s of audio...")
+            process(np.concatenate(pieces), rate)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_capture()
+        end_dt = datetime.now().astimezone()
+        meta["end"] = end_dt.isoformat(timespec="seconds")
+        final_path = os.path.join(
+            args.out_dir, f"session_{stamp}_to_{end_dt.strftime(stamp_fmt)}.json")
+        tracker.save(running_path, meta)
+        os.replace(running_path, final_path)
+ 
+    for e in errors:
+        print(f"Error in audio callback: {e}", file=sys.stderr)
+    if getattr(session, "captured_only_silence", False):
+        print(PERMISSION_HINT, file=sys.stderr)
+
+    print(f"\nSession saved to {final_path}")
+ 
+ 
+if __name__ == "__main__":
+    main()
