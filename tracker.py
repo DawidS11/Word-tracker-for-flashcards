@@ -6,6 +6,7 @@ Transcribes everything your Mac plays (system audio output) and tracks word stat
   words --> sliding window of N words
             map 1 (counts):   word -> int      (incremented for the window's center word)
             map 2 (contexts): word -> string   (the window text, saved once count > M)
+            ignored set:      set of words     (removed and skipped once count > MAX)
  
 Requires macOS 14.2+, Python 3.11+, and:  pip install catap faster-whisper numpy scipy
 """
@@ -33,32 +34,48 @@ MIN_RMS = 0.002       # chunks quieter than this are treated as silence and skip
  
  
 # --------------------------------------------------------------------------- #
-# Sliding window + the two hash maps
+# Sliding window + the two hash maps + ignored set
 # --------------------------------------------------------------------------- #
 class WordWindow:
-    def __init__(self, n, m):
-        self.n = n                          # window size
-        self.m = m                          # threshold
-        self.window = deque(maxlen=n)       # current_words
-        self.counts = defaultdict(int)      # map 1: str -> int
-        self.contexts = {}                  # map 2: str -> str
+    def __init__(self, n, m, max_occurrences):
+        self.n = n                                  # window size
+        self.m = m                                  # min threshold for context
+        self.max_occurrences = max_occurrences      # max threshold before removal
+        self.window = deque(maxlen=n)               # current_words
+        self.counts = defaultdict(int)              # map 1: str -> int
+        self.contexts = {}                          # map 2: str -> str
+        self.ignored = set()                        # words exceeding max_occurrences
  
     def push(self, word):
         self.window.append(word)
         if len(self.window) < self.n:
-            return                          # wait until the window is full
+            return                                  # wait until the window is full
  
-        center = self.window[self.n // 2]   # current_words[N/2]
+        center = self.window[self.n // 2]           # current_words[N/2]
+        if center in self.ignored:
+            return
+ 
         self.counts[center] += 1
+ 
+        if self.counts[center] > self.max_occurrences:
+            del self.counts[center]
+            self.contexts.pop(center, None)
+            self.ignored.add(center)
+            return
  
         if self.counts[center] > self.m:
             self.contexts[center] = " ".join(self.window)   # always keep the latest
  
     def save(self, path, meta=None):
-        tmp = path + ".tmp"                 # atomic write: never leaves a half file
+        tmp = path + ".tmp"                         # atomic write: never leaves a half file
+        payload = {
+            "meta": meta or {},
+            "counts": self.counts,
+            "contexts": self.contexts,
+            "ignored": sorted(self.ignored),
+        }
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"meta": meta or {}, "counts": self.counts, "contexts": self.contexts},
-                      f, indent=2, ensure_ascii=False)
+            json.dump(payload, f, indent=2, ensure_ascii=False)
         os.replace(tmp, path)
  
     def load(self, path):
@@ -67,8 +84,16 @@ class WordWindow:
                 data = json.load(f)
         except FileNotFoundError:
             return
-        self.counts.update(data.get("counts", {}))
-        self.contexts.update(data.get("contexts", {}))
+        self.ignored.update(data.get("ignored", []))
+        for word, count in data.get("counts", {}).items():
+            if word not in self.ignored:
+                if count > self.max_occurrences:
+                    self.ignored.add(word)
+                else:
+                    self.counts[word] = count
+        for word, ctx in data.get("contexts", {}).items():
+            if word not in self.ignored:
+                self.contexts[word] = ctx
  
  
 def tokenize(text):
@@ -133,8 +158,12 @@ PERMISSION_HINT = (
  
 def main():
     p = argparse.ArgumentParser(description="Transcribe Mac system audio and track words.")
-    p.add_argument("-n", type=int, default=7, help="sliding window size (odd = true center)")
-    p.add_argument("-m", type=int, default=3, help="count threshold for map 2")
+    p.add_argument("--context-words", type=int, default=15,
+                   help="number of surrounding words to capture as context")
+    p.add_argument("--min-occurrences", type=int, default=2,
+                   help="minimum times a word must appear before saving its context")
+    p.add_argument("--max-occurrences", type=int, default=5,
+                   help="remove and ignore words exceeding this count")
     p.add_argument("--model", default="small",
                    help="whisper model: tiny, base, small, medium (add .en for English-only)")
     p.add_argument("--language", default="es",
@@ -145,10 +174,12 @@ def main():
                    help="start from the counts/contexts of an earlier session file")
     args = p.parse_args()
  
-    if args.n < 1:
-        sys.exit("-n must be at least 1")
+    if args.context_words < 1:
+        sys.exit("--context-words must be at least 1")
+    if args.max_occurrences < 1:
+        sys.exit("--max-occurrences must be at least 1")
  
-    tracker = WordWindow(args.n, args.m)
+    tracker = WordWindow(args.context_words, args.min_occurrences, args.max_occurrences)
     if args.resume:
         tracker.load(args.resume)           # every session otherwise starts empty
  
@@ -191,8 +222,9 @@ def main():
         "end": None,
         "model": args.model,
         "language": args.language,
-        "n": args.n,
-        "m": args.m,
+        "context_words": args.context_words,
+        "min_occurrences": args.min_occurrences,
+        "max_occurrences": args.max_occurrences,
         "resumed_from": args.resume,
     }
  
@@ -273,56 +305,4 @@ def main():
             try:
                 item = q.get(timeout=0.5)
             except queue.Empty:
-                if getattr(session, "capture_failed", False):
-                    print("Capture failed (device change, sleep/wake, or overflow). "
-                          "Restart the script.", file=sys.stderr)
-                    break
-                continue
-            if item is None:
-                break
- 
-            rate, samples = item
-            pieces.append(samples)
-            buffered += len(samples)
-            if buffered >= int(rate * CHUNK_SECONDS):
-                process(np.concatenate(pieces), rate)
-                pieces, buffered = [], 0
- 
-        # Leaving the loop: stop capturing, collect what was already delivered,
-        # and transcribe whatever is left even though it is shorter than a full chunk.
-        stop_capture()
-        while True:
-            try:
-                item = q.get_nowait()
-            except queue.Empty:
-                break
-            if item is None:
-                break
-            rate, samples = item
-            pieces.append(samples)
-            buffered += len(samples)
-        if rate and buffered >= int(rate * min_flush_seconds):
-            print(f"Transcribing the last {buffered / rate:.0f}s of audio...")
-            process(np.concatenate(pieces), rate)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        stop_capture()
-        end_dt = datetime.now().astimezone()
-        meta["end"] = end_dt.isoformat(timespec="seconds")
-        final_path = os.path.join(
-            args.out_dir, f"session_{stamp}_to_{end_dt.strftime(stamp_fmt)}.json")
-        tracker.save(running_path, meta)
-        os.replace(running_path, final_path)
- 
-    for e in errors:
-        print(f"Error in audio callback: {e}", file=sys.stderr)
-    if getattr(session, "captured_only_silence", False):
-        print(PERMISSION_HINT, file=sys.stderr)
-
-    print(f"\nSession saved to {final_path}")
- 
- 
-if __name__ == "__main__":
-    main()
- 
+                if getattr(session, "capture_failed",
