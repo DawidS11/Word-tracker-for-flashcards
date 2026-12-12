@@ -41,10 +41,10 @@ MIN_RMS = 0.002       # chunks quieter than this are treated as silence and skip
 # Sliding window + the two hash maps + ignored set
 # --------------------------------------------------------------------------- #
 class WordWindow:
-    def __init__(self, n, m, max_occurrences, lang="es", zipf_range=None):
+    def __init__(self, n, m=None, max_occurrences=None, lang="es", zipf_range=None):
         self.n = n                                  # window size
-        self.m = m                                  # min threshold for context
-        self.max_occurrences = max_occurrences      # max threshold before removal
+        self.m = m                                  # min threshold for context (None = save immediately)
+        self.max_occurrences = max_occurrences      # max threshold before removal (None = no limit)
         self.lang = lang                            # language code for lemmatization/wordfreq
         self.zipf_range = zipf_range                # (min_zipf, max_zipf) or None
         self.window = deque(maxlen=n)               # stores (raw_word, lemma) tuples
@@ -83,13 +83,13 @@ class WordWindow:
  
         self.counts[center_lemma] += 1
  
-        if self.counts[center_lemma] > self.max_occurrences:
+        if self.max_occurrences is not None and self.counts[center_lemma] > self.max_occurrences:
             del self.counts[center_lemma]
             self.contexts.pop(center_lemma, None)
             self.ignored.add(center_lemma)
             return
  
-        if self.counts[center_lemma] > self.m:
+        if self.m is None or self.counts[center_lemma] > self.m:
             # Keep original spoken words in the context snippet for natural reading
             self.contexts[center_lemma] = " ".join(w for w, _ in self.window)
  
@@ -115,7 +115,10 @@ class WordWindow:
         for word, count in data.get("counts", {}).items():
             lemma = self._to_lemma(word)
             if lemma not in self.ignored:
-                if count > self.max_occurrences or not self._is_in_zipf_range(lemma):
+                exceeds_max = (
+                    self.max_occurrences is not None and count > self.max_occurrences
+                )
+                if exceeds_max or not self._is_in_zipf_range(lemma):
                     self.ignored.add(lemma)
                 else:
                     self.counts[lemma] += count
@@ -189,12 +192,12 @@ def main():
     p = argparse.ArgumentParser(description="Transcribe Mac system audio and track words.")
     p.add_argument("--context-words", type=int, default=15,
                    help="number of surrounding words to capture as context")
-    p.add_argument("--min-occurrences", type=int, default=2,
-                   help="minimum times a word must appear before saving its context")
-    p.add_argument("--max-occurrences", type=int, default=5,
-                   help="remove and ignore words exceeding this count")
+    p.add_argument("--min-occurrences", type=int, default=None,
+                   help="minimum times a word must appear before saving its context (default: save immediately)")
+    p.add_argument("--max-occurrences", type=int, default=None,
+                   help="remove and ignore words exceeding this count (default: no upper limit)")
     p.add_argument("--zipf-range", type=float, nargs=2, metavar=("MIN", "MAX"),
-                   help="keep only words whose Zipf frequency falls within [MIN, MAX] (0-8 scale, e.g. 1.5 4.0 for C1+)")
+                   help="keep only words whose Zipf frequency falls within [MIN, MAX] (0-8 scale, e.g. 1.0 3.6 for C1+)")
     p.add_argument("--model", default="small",
                    help="whisper model: tiny, base, small, medium (add .en for English-only)")
     p.add_argument("--language", default="es",
@@ -207,8 +210,16 @@ def main():
  
     if args.context_words < 1:
         sys.exit("--context-words must be at least 1")
-    if args.max_occurrences < 1:
+    if args.min_occurrences is not None and args.min_occurrences < 0:
+        sys.exit("--min-occurrences must be at least 0")
+    if args.max_occurrences is not None and args.max_occurrences < 1:
         sys.exit("--max-occurrences must be at least 1")
+    if (
+        args.min_occurrences is not None
+        and args.max_occurrences is not None
+        and args.min_occurrences >= args.max_occurrences
+    ):
+        sys.exit("--min-occurrences must be less than --max-occurrences")
     if args.zipf_range is not None:
         if args.zipf_range[0] > args.zipf_range[1]:
             sys.exit("--zipf-range MIN must be less than or equal to MAX")
