@@ -3,11 +3,11 @@
 Transcribes everything your Mac plays (system audio output) and tracks word stats.
  
   catap (Core Audio tap) --buffers--> this script --> faster-whisper --> words
-  words --> lemmatized & checked against Zipf frequency range (wordfreq)
+  words --> proper-noun filter, lemmatized & checked against Zipf range (wordfreq)
         --> sliding window of N words
             map 1 (counts):   lemma -> int     (incremented for the window's center word)
             map 2 (contexts): lemma -> string  (original window text, saved once count > M)
-            ignored set:      set of lemmas    (skipped if out of Zipf range or count > MAX)
+            ignored set:      set of lemmas    (skipped if proper noun, out of Zipf range, or count > MAX)
  
 Requires macOS 14.2+, Python 3.11+, and:
   pip install catap faster-whisper numpy scipy simplemma wordfreq
@@ -47,10 +47,10 @@ class WordWindow:
         self.max_occurrences = max_occurrences      # max threshold before removal (None = no limit)
         self.lang = lang                            # language code for lemmatization/wordfreq
         self.zipf_range = zipf_range                # (min_zipf, max_zipf) or None
-        self.window = deque(maxlen=n)               # stores (raw_word, lemma) tuples
+        self.window = deque(maxlen=n)               # stores (raw_word, lemma, is_proper) tuples
         self.counts = defaultdict(int)              # map 1: lemma -> int
         self.contexts = {}                          # map 2: lemma -> str
-        self.ignored = set()                        # lemmas exceeding max_occurrences or out of Zipf range
+        self.ignored = set()                        # lemmas ignored by proper noun, Zipf range, or max count
  
     def _to_lemma(self, word):
         if self.lang and self.lang != "auto":
@@ -67,14 +67,14 @@ class WordWindow:
         freq = zipf_frequency(lemma, self.lang)
         return min_z <= freq <= max_z
  
-    def push(self, raw_word):
+    def push(self, raw_word, is_proper=False):
         lemma = self._to_lemma(raw_word)
-        self.window.append((raw_word, lemma))
+        self.window.append((raw_word, lemma, is_proper))
         if len(self.window) < self.n:
             return                                  # wait until the window is full
  
-        _, center_lemma = self.window[self.n // 2]
-        if center_lemma in self.ignored:
+        _, center_lemma, center_is_proper = self.window[self.n // 2]
+        if center_lemma in self.ignored or center_is_proper:
             return
  
         if not self._is_in_zipf_range(center_lemma):
@@ -91,7 +91,7 @@ class WordWindow:
  
         if self.m is None or self.counts[center_lemma] > self.m:
             # Keep original spoken words in the context snippet for natural reading
-            self.contexts[center_lemma] = " ".join(w for w, _ in self.window)
+            self.contexts[center_lemma] = " ".join(w for w, _, _ in self.window)
  
     def save(self, path, meta=None):
         tmp = path + ".tmp"                         # atomic write: never leaves a half file
@@ -129,8 +129,13 @@ class WordWindow:
  
  
 def tokenize(text):
-    # words with optional inner apostrophes/hyphens: don't, well-known
-    return re.findall(r"[^\W_]+(?:['’-][^\W_]+)*", text.lower())
+    """Yield (lowercase_word, is_proper_noun) tuples using sentence capitalization."""
+    sentences = re.split(r'(?<=[.!?¿¡])\s+', text.strip())
+    for sentence in sentences:
+        words = re.findall(r"[^\W_]+(?:['’-][^\W_]+)*", sentence)
+        for idx, word in enumerate(words):
+            is_proper = idx > 0 and word[0].isupper()
+            yield word.lower(), is_proper
  
  
 # --------------------------------------------------------------------------- #
@@ -343,8 +348,8 @@ def main():
         if not text:
             return
 
-        for word in tokenize(text):
-            tracker.push(word)
+        for word, is_proper in tokenize(text):
+            tracker.push(word, is_proper=is_proper)
         tracker.save(running_path, meta)
  
     session.start()
