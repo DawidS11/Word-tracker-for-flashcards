@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""
+Transcribes everything your Mac plays (system audio output) and tracks word stats.
+ 
+  catap (Core Audio tap) --buffers--> this script --> faster-whisper --> words
+  words --> sliding window of N words
+            map 1 (counts):   word -> int      (incremented for the window's center word)
+            map 2 (contexts): word -> string   (the window text, saved once count > M)
+ 
+Requires macOS 14.2+, Python 3.11+, and:  pip install catap faster-whisper numpy scipy
+"""
+import argparse
+import json
+import math
+import os
+import queue
+import re
+import signal
+import sys
+import threading
+import time
+from collections import defaultdict, deque
+from datetime import datetime
+ 
+import numpy as np
+from catap import record_system_audio
+from faster_whisper import WhisperModel
+from scipy.signal import resample_poly
+ 
+WHISPER_RATE = 16000
+CHUNK_SECONDS = 30.0   # audio collected before each transcription
+MIN_RMS = 0.002       # chunks quieter than this are treated as silence and skipped
+ 
+ 
+# --------------------------------------------------------------------------- #
+# Sliding window + the two hash maps
+# --------------------------------------------------------------------------- #
+class WordWindow:
+    def __init__(self, n, m):
+        self.n = n                          # window size
+        self.m = m                          # threshold
+        self.window = deque(maxlen=n)       # current_words
+        self.counts = defaultdict(int)      # map 1: str -> int
+        self.contexts = {}                  # map 2: str -> str
+ 
+    def push(self, word):
+        self.window.append(word)
+        if len(self.window) < self.n:
+            return                          # wait until the window is full
+ 
+        center = self.window[self.n // 2]   # current_words[N/2]
+        self.counts[center] += 1
+ 
+        if self.counts[center] > self.m:
+            self.contexts[center] = " ".join(self.window)   # always keep the latest
+ 
+    def save(self, path, meta=None):
+        tmp = path + ".tmp"                 # atomic write: never leaves a half file
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"meta": meta or {}, "counts": self.counts, "contexts": self.contexts},
+                      f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+ 
+    def load(self, path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return
+        self.counts.update(data.get("counts", {}))
+        self.contexts.update(data.get("contexts", {}))
+ 
+ 
+def tokenize(text):
+    # words with optional inner apostrophes/hyphens: don't, well-known
+    return re.findall(r"[^\W_]+(?:['’-][^\W_]+)*", text.lower())
+ 
+ 
+# --------------------------------------------------------------------------- #
+# catap buffer handling
+# --------------------------------------------------------------------------- #
+_BYTES_ATTRS = ("data", "audio_data", "samples", "raw", "pcm", "bytes")
+ 
+ 
+def buffer_to_mono_float32(buf):
+    """Convert a catap AudioBuffer to a mono float32 numpy array.
+ 
+    catap's docs say the callback gets an AudioBuffer with copied audio bytes, a
+    frame count and a stream format, and that taps normally deliver float32.
+    They don't name the bytes attribute, so we probe the likely names and fail
+    with a clear message listing what the object really has.
+    """
+    raw = None
+    for name in _BYTES_ATTRS:
+        raw = getattr(buf, name, None)
+        if raw is not None:
+            break
+    if raw is None:
+        attrs = ", ".join(a for a in dir(buf) if not a.startswith("_"))
+        raise RuntimeError(f"Don't know which AudioBuffer attribute holds the samples. "
+                           f"Available: {attrs}")
+    raw = bytes(raw)
+    frames = buf.frame_count
+    if not frames or not raw:
+        return None
+ 
+    bytes_per_frame = len(raw) // frames
+    if bytes_per_frame == 4:                # float32 mono (what mono=True should give)
+        return np.frombuffer(raw, dtype="<f4").astype(np.float32)
+    if bytes_per_frame == 8:                # float32 stereo -> average channels
+        return np.frombuffer(raw, dtype="<f4").reshape(-1, 2).mean(axis=1).astype(np.float32)
+    if bytes_per_frame == 2:                # int16 mono
+        return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    raise RuntimeError(f"Unexpected audio layout: {bytes_per_frame} bytes per frame")
+ 
+ 
+def to_whisper_rate(audio, src_rate):
+    if src_rate == WHISPER_RATE:
+        return audio.astype(np.float32)
+    g = math.gcd(WHISPER_RATE, src_rate)
+    return resample_poly(audio, WHISPER_RATE // g, src_rate // g).astype(np.float32)
+ 
+ 
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+ 
+PERMISSION_HINT = (
+    "Only silence was captured. Allow your terminal app in System Settings > "
+    "Privacy & Security > Screen & System Audio Recording, then fully restart the terminal."
+)
+ 
+ 
+def main():
+    p = argparse.ArgumentParser(description="Transcribe Mac system audio and track words.")
+    p.add_argument("-n", type=int, default=7, help="sliding window size (odd = true center)")
+    p.add_argument("-m", type=int, default=3, help="count threshold for map 2")
+    p.add_argument("--model", default="small",
+                   help="whisper model: tiny, base, small, medium (add .en for English-only)")
+    p.add_argument("--language", default="es",
+                   help="language code (es, en, de, ...), or 'auto' to detect per chunk")
+    p.add_argument("--out-dir", default="sessions",
+                   help="folder where each session's file is written")
+    p.add_argument("--resume", metavar="FILE",
+                   help="start from the counts/contexts of an earlier session file")
+    args = p.parse_args()
+ 
+    if args.n < 1:
+        sys.exit("-n must be at least 1")
+ 
+    tracker = WordWindow(args.n, args.m)
+    if args.resume:
+        tracker.load(args.resume)           # every session otherwise starts empty
+ 
+    print(f"Loading model {args.model} (first run downloads it)...")
+    model = WhisperModel(args.model, device="cpu", compute_type="int8")
+ 
+    q = queue.Queue()
+    errors = []
+ 
+    def on_buffer(buf):
+        # Runs on catap's worker thread: keep it quick, never call session.stop() here.
+        try:
+            audio = buffer_to_mono_float32(buf)
+            if audio is not None:
+                q.put((int(buf.format.sample_rate), audio))
+        except Exception as e:              # surface problems on the main thread
+            errors.append(e)
+            q.put(None)
+ 
+    # Streaming-only capture of all system audio, mixed to mono, speakers unmuted.
+    try:
+        session = record_system_audio(on_buffer=on_buffer, mono=True)
+    except TypeError:                       # in case output_path is a required positional
+        session = record_system_audio(None, on_buffer=on_buffer, mono=True)
+ 
+    language = None if args.language == "auto" else args.language
+    pieces, buffered, rate = [], 0, None
+    heard_sound, silent_chunks, hinted = False, 0, False
+    min_flush_seconds = 1.0                 # don't transcribe less than this when stopping
+ 
+    # One file per run. While running it is called session_<start>_running.json;
+    # when the run ends it is renamed to session_<start>_to_<end>.json.
+    os.makedirs(args.out_dir, exist_ok=True)
+    stamp_fmt = "%Y-%m-%d_%H-%M-%S"
+    start_dt = datetime.now().astimezone()
+    stamp = start_dt.strftime(stamp_fmt)
+    running_path = os.path.join(args.out_dir, f"session_{stamp}_running.json")
+    meta = {
+        "start": start_dt.isoformat(timespec="seconds"),
+        "end": None,
+        "model": args.model,
+        "language": args.language,
+        "n": args.n,
+        "m": args.m,
+        "resumed_from": args.resume,
+    }
+ 
+    # --- graceful stop: type q + Enter, or press Ctrl-C once ------------------
+    stop_requested = threading.Event()
+    capture_stopped = False
+ 
+    def begin_stop():
+        if not stop_requested.is_set():
+            stop_requested.set()
+            print("\nStopping: transcribing the remaining audio... "
+                  "(Ctrl-C again to quit immediately)")
+ 
+    def on_sigint(signum, frame):
+        if stop_requested.is_set():
+            raise KeyboardInterrupt         # second Ctrl-C: quit right now
+        begin_stop()
+ 
+    signal.signal(signal.SIGINT, on_sigint)
+ 
+    def watch_stdin():
+        for line in sys.stdin:
+            if line.strip().lower() in ("q", "quit", "exit", "stop"):
+                begin_stop()
+                return
+ 
+    def stop_capture():
+        nonlocal capture_stopped
+        if capture_stopped:
+            return
+        capture_stopped = True
+        try:
+            session.stop()
+        except Exception as e:
+            print(f"(catap stop reported: {e})", file=sys.stderr)
+ 
+    # --- transcribe one block of audio and feed the sliding window -------------
+    def process(audio, audio_rate):
+        nonlocal heard_sound, silent_chunks, hinted
+        rms = float(np.sqrt(np.mean(audio ** 2)))
+        if rms < MIN_RMS:
+            if not heard_sound:
+                silent_chunks += 1
+                if silent_chunks == 2 and not hinted:
+                    print("(still silent: is audio playing? If so, " + PERMISSION_HINT + ")",
+                          file=sys.stderr)
+                    hinted = True
+            return
+        heard_sound = True
+ 
+        audio16k = to_whisper_rate(audio, audio_rate)
+        t0 = time.time()
+        segments, _ = model.transcribe(
+            audio16k, language=language, vad_filter=True,
+            condition_on_previous_text=False, beam_size=1)
+        text = " ".join(s.text.strip() for s in segments).strip()
+        elapsed = time.time() - t0
+ 
+        if elapsed > len(audio16k) / WHISPER_RATE:
+            print("  (warning: transcription is slower than real time; "
+                  "use a smaller --model)", file=sys.stderr)
+        if not text:
+            return
+
+        for word in tokenize(text):
+            tracker.push(word)
+        tracker.save(running_path, meta)
+ 
+    session.start()
+    if sys.stdin.isatty():
+        threading.Thread(target=watch_stdin, daemon=True).start()
+    print("Listening to system audio... play something.")
+    print("To stop: type q and press Enter, or press Ctrl-C once. "
+          "The last partial chunk is transcribed before exiting.\n")
+ 
+    try:
+        while not stop_requested.is_set():
+            try:
+                item = q.get(timeout=0.5)
+            except queue.Empty:
+                if getattr(session, "capture_failed", False):
+                    print("Capture failed (device change, sleep/wake, or overflow). "
+                          "Restart the script.", file=sys.stderr)
+                    break
+                continue
+            if item is None:
+                break
+ 
+            rate, samples = item
+            pieces.append(samples)
+            buffered += len(samples)
+            if buffered >= int(rate * CHUNK_SECONDS):
+                process(np.concatenate(pieces), rate)
+                pieces, buffered = [], 0
+ 
+        # Leaving the loop: stop capturing, collect what was already delivered,
+        # and transcribe whatever is left even though it is shorter than a full chunk.
+        stop_capture()
+        while True:
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                break
+            rate, samples = item
+            pieces.append(samples)
+            buffered += len(samples)
+        if rate and buffered >= int(rate * min_flush_seconds):
+            print(f"Transcribing the last {buffered / rate:.0f}s of audio...")
+            process(np.concatenate(pieces), rate)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_capture()
+        end_dt = datetime.now().astimezone()
+        meta["end"] = end_dt.isoformat(timespec="seconds")
+        final_path = os.path.join(
+            args.out_dir, f"session_{stamp}_to_{end_dt.strftime(stamp_fmt)}.json")
+        tracker.save(running_path, meta)
+        os.replace(running_path, final_path)
+ 
+    for e in errors:
+        print(f"Error in audio callback: {e}", file=sys.stderr)
+    if getattr(session, "captured_only_silence", False):
+        print(PERMISSION_HINT, file=sys.stderr)
+
+    print(f"\nSession saved to {final_path}")
+ 
+ 
+if __name__ == "__main__":
+    main()
+ 
