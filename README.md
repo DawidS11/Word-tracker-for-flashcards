@@ -89,7 +89,7 @@ Because CEFR levels are defined by communicative ability rather than strict freq
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--context-words N` | `15` | Number of surrounding words to capture as context. An odd number gives a true center with an equal number of words on each side. Larger values give longer contexts. |
+| `--context-words N` | `25` | Number of surrounding words to capture as context. An odd number gives a true center with an equal number of words on each side. Larger values give longer contexts. |
 | `--min-occurrences N` | none | Optional minimum times a lemma must appear before saving its context. When omitted, contexts are saved immediately from the 1st occurrence. When set, a lemma's context is stored once its count is **higher** than `N` (e.g., `--min-occurrences 2` saves from the 3rd occurrence), which helps filter out one-off transcription noise. |
 | `--max-occurrences N` | none | Optional maximum times a lemma can appear before being removed. When omitted, words have no upper limit. When set, exceeding `N` deletes the lemma from `counts` and `contexts` and adds it to `ignored`. |
 | `--zipf-range MIN MAX` | none | Keep only lemmas whose Zipf frequency falls within `[MIN, MAX]` on a 0–8 scale (e.g., `--zipf-range 1.0 3.6` for Spanish C1+, or `--zipf-range 3.6 4.4` for B2 only). Requires a specific `--language` (cannot be used with `auto`). |
