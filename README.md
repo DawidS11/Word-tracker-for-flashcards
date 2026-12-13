@@ -1,6 +1,18 @@
 # Word-tracker-for-flashcards
 
-A macOS command-line tool that transcribes everything your Mac plays (system audio output) and tracks which words you hear within a target frequency range, together with the context they appear in. A second script turns a session into Anki flashcards. Handy for learning from podcasts, videos and talks without cluttering your list with overly common words.
+A macOS command-line tool that transcribes everything your Mac plays (system audio output) and tracks which words you hear within a target frequency range, together with the context they appear in. A second script turns a session into Anki flashcards.
+
+## The problem
+
+Learning new vocabulary gets tricky once you reach a high level in a foreign language. You may understand a word from context in the moment but never actually remember it. The tracker runs in the background while you learn passively, for example while watching a movie. It saves words that may be of interest, so you can add them to your flashcard decks later instead of pausing the movie to write them down. It also saves the latest context of each word, so you can see exactly how it was used.
+
+## Example card
+
+| Front | Back |
+|---|---|
+| lleva un vestido de seda XXX1 | morado (XXX1=morada) |
+
+## Overview
 
 Transcription runs locally with [faster-whisper](https://github.com/SYSTRAN/faster-whisper). Audio is captured with [catap](https://pypi.org/project/catap/), which uses Apple's Core Audio taps, so no virtual audio driver is needed and your volume keys keep working.
 
