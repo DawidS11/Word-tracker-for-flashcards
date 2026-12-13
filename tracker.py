@@ -5,9 +5,9 @@ Transcribes everything your Mac plays (system audio output) and tracks word stat
   catap (Core Audio tap) --buffers--> this script --> faster-whisper --> words
   words --> proper-noun filter, lemmatized & checked against Zipf range (wordfreq)
         --> sliding window of N words
-            map 1 (counts):   lemma -> int     (incremented for the window's center word)
-            map 2 (contexts): lemma -> string  (original window text, saved once count > M)
-            ignored set:      set of lemmas    (skipped if proper noun, out of Zipf range, or count > MAX)
+            map 1 (counts):   lemma -> int
+            map 2 (contexts): lemma -> {"text": str, "words": list[str]}
+            ignored set:      set of lemmas
  
 Requires macOS 14.2+, Python 3.11+, and:
   pip install catap faster-whisper numpy scipy simplemma wordfreq
@@ -49,8 +49,8 @@ class WordWindow:
         self.zipf_range = zipf_range                # (min_zipf, max_zipf) or None
         self.window = deque(maxlen=n)               # stores (raw_word, lemma, is_proper) tuples
         self.counts = defaultdict(int)              # map 1: lemma -> int
-        self.contexts = {}                          # map 2: lemma -> str
-        self.ignored = set()                        # lemmas ignored by proper noun, Zipf range, or max count
+        self.contexts = {}                          # map 2: lemma -> {"text": str, "words": list[str]}
+        self.ignored = set()                        # lemmas ignored by Zipf range or max count
  
     def _to_lemma(self, word):
         if self.lang and self.lang != "auto":
@@ -74,7 +74,7 @@ class WordWindow:
             return                                  # wait until the window is full
  
         _, center_lemma, center_is_proper = self.window[self.n // 2]
-        if center_lemma in self.ignored or center_is_proper:
+        if center_is_proper or center_lemma in self.ignored:
             return
  
         if not self._is_in_zipf_range(center_lemma):
@@ -90,8 +90,12 @@ class WordWindow:
             return
  
         if self.m is None or self.counts[center_lemma] > self.m:
-            # Keep original spoken words in the context snippet for natural reading
-            self.contexts[center_lemma] = " ".join(w for w, _, _ in self.window)
+            # Record the context snippet and every literal occurrence of the target lemma in order
+            matched_words = [w for w, l, _ in self.window if l == center_lemma]
+            self.contexts[center_lemma] = {
+                "text": " ".join(w for w, _, _ in self.window),
+                "words": matched_words,
+            }
  
     def save(self, path, meta=None):
         tmp = path + ".tmp"                         # atomic write: never leaves a half file
@@ -125,7 +129,16 @@ class WordWindow:
         for word, ctx in data.get("contexts", {}).items():
             lemma = self._to_lemma(word)
             if lemma not in self.ignored and lemma in self.counts:
-                self.contexts[lemma] = ctx
+                if isinstance(ctx, dict):
+                    if "words" in ctx:
+                        self.contexts[lemma] = ctx
+                    elif "word" in ctx:
+                        self.contexts[lemma] = {
+                            "text": ctx.get("text", ""),
+                            "words": [ctx["word"]],
+                        }
+                else:
+                    self.contexts[lemma] = {"text": ctx, "words": [word]}
  
  
 def tokenize(text):
