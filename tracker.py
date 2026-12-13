@@ -207,7 +207,7 @@ PERMISSION_HINT = (
  
 def main():
     p = argparse.ArgumentParser(description="Transcribe Mac system audio and track words.")
-    p.add_argument("--context-words", type=int, default=15,
+    p.add_argument("--context-words", type=int, default=25,
                    help="number of surrounding words to capture as context")
     p.add_argument("--min-occurrences", type=int, default=None,
                    help="minimum times a word must appear before saving its context (default: save immediately)")
