@@ -16,10 +16,8 @@ import os
 import re
 import sys
  
-import simplemma
  
- 
-def mask_target_words(context, target_lemma, literal_words, lang, placeholder="XXX"):
+def mask_target_words(context, target_lemma, literal_words, placeholder="XXX"):
     """Replace each occurrence of `target_lemma` in `context` with `XXX1`, `XXX2`, ...
     Returns `(masked_context, matched_tokens_in_order)`.
     """
@@ -29,14 +27,7 @@ def mask_target_words(context, target_lemma, literal_words, lang, placeholder="X
     def replace_match(match):
         token = match.group(0)
         lower = token.lower()
-        is_match = lower == target_lemma or lower in literal_set
-        if not is_match and lang and lang != "auto":
-            try:
-                is_match = simplemma.lemmatize(lower, lang=lang).lower() == target_lemma
-            except ValueError:
-                pass
- 
-        if is_match:
+        if lower == target_lemma or lower in literal_set:
             matched_tokens.append(token)
             return f"{placeholder}{len(matched_tokens)}"
         return token
@@ -58,8 +49,6 @@ def main():
                    help="space-separated Anki tags to attach to all imported notes (e.g. 'spanish c1')")
     p.add_argument("--placeholder", default="XXX",
                    help="prefix used to hide target words in context (default: XXX -> XXX1, XXX2...)")
-    p.add_argument("--language", default=None,
-                   help="override session language code for matching inflected forms (e.g. es, en)")
     p.add_argument("--sort-by", choices=("count", "alpha", "order"), default="count",
                    help="order cards by occurrence count descending, alphabetically, or session order (default: count)")
     args = p.parse_args()
@@ -72,10 +61,8 @@ def main():
     except json.JSONDecodeError as e:
         sys.exit(f"Invalid JSON in {args.session_file}: {e}")
  
-    meta = data.get("meta", {})
     counts = data.get("counts", {})
     contexts = data.get("contexts", {})
-    lang = args.language or meta.get("language", "es")
  
     if not contexts:
         sys.exit("No contexts found in session file. Nothing to export.")
@@ -125,7 +112,6 @@ def main():
                 context_text,
                 lemma.lower(),
                 saved_words,
-                lang,
                 placeholder=args.placeholder,
             )
             mappings = ", ".join(

@@ -3,14 +3,15 @@
 Transcribes everything your Mac plays (system audio output) and tracks word stats.
  
   catap (Core Audio tap) --buffers--> this script --> faster-whisper --> words
-  words --> proper-noun filter, lemmatized & checked against Zipf range (wordfreq)
+  words --> proper-noun filter, lemmatized in context (spaCy) & checked against Zipf range (wordfreq)
         --> sliding window of N words
             map 1 (counts):   lemma -> int
             map 2 (contexts): lemma -> {"text": str, "words": list[str]}
             ignored set:      set of lemmas
  
 Requires macOS 14.2+, Python 3.11+, and:
-  pip install catap faster-whisper numpy scipy simplemma wordfreq
+  pip install catap faster-whisper numpy scipy spacy wordfreq
+  python -m spacy download es_core_news_sm
 """
 import argparse
 import json
@@ -26,7 +27,7 @@ from collections import defaultdict, deque
 from datetime import datetime
  
 import numpy as np
-import simplemma
+import spacy
 from catap import record_system_audio
 from faster_whisper import WhisperModel
 from scipy.signal import resample_poly
@@ -35,6 +36,15 @@ from wordfreq import zipf_frequency
 WHISPER_RATE = 16000
 CHUNK_SECONDS = 30.0   # audio collected before each transcription
 MIN_RMS = 0.002       # chunks quieter than this are treated as silence and skipped
+SPACY_MODELS = {      # default spaCy model per --language
+    "es": "es_core_news_sm",
+    "en": "en_core_web_sm",
+    "de": "de_core_news_sm",
+    "fr": "fr_core_news_sm",
+    "it": "it_core_news_sm",
+    "pt": "pt_core_news_sm",
+}
+WORD_RE = re.compile(r"[^\W_]+(?:['’-][^\W_]+)*")
 MIN_FLUSH_SECONDS = 1.0  # don't transcribe less than this when stopping
  
  
@@ -46,20 +56,12 @@ class WordWindow:
         self.n = n                                  # window size
         self.m = m                                  # min threshold for context (None = save immediately)
         self.max_occurrences = max_occurrences      # max threshold before removal (None = no limit)
-        self.lang = lang                            # language code for lemmatization/wordfreq
+        self.lang = lang                            # language code for wordfreq
         self.zipf_range = zipf_range                # (min_zipf, max_zipf) or None
         self.window = deque(maxlen=n)               # stores (raw_word, lemma, is_proper) tuples
         self.counts = defaultdict(int)              # map 1: lemma -> int
         self.contexts = {}                          # map 2: lemma -> {"text": str, "words": list[str]}
         self.ignored = set()                        # lemmas ignored by Zipf range or max count
- 
-    def _to_lemma(self, word):
-        if self.lang and self.lang != "auto":
-            try:
-                return simplemma.lemmatize(word, lang=self.lang).lower()
-            except ValueError:
-                pass
-        return word
  
     def _exceeds_max(self, count):
         return self.max_occurrences is not None and count > self.max_occurrences
@@ -71,8 +73,7 @@ class WordWindow:
         freq = zipf_frequency(lemma, self.lang)
         return min_z <= freq <= max_z
  
-    def push(self, raw_word, is_proper=False):
-        lemma = self._to_lemma(raw_word)
+    def push(self, raw_word, lemma, is_proper=False):
         self.window.append((raw_word, lemma, is_proper))
         if len(self.window) < self.n:
             return                                  # wait until the window is full
@@ -121,7 +122,7 @@ class WordWindow:
             return
         self.ignored.update(data.get("ignored", []))
         for word, count in data.get("counts", {}).items():
-            lemma = self._to_lemma(word)
+            lemma = word                            # saved keys are already lemmas
             if lemma in self.ignored:
                 continue
             if self._exceeds_max(count) or not self._is_in_zipf_range(lemma):
@@ -129,7 +130,7 @@ class WordWindow:
             else:
                 self.counts[lemma] += count
         for word, ctx in data.get("contexts", {}).items():
-            lemma = self._to_lemma(word)
+            lemma = word
             if lemma in self.ignored or lemma not in self.counts:
                 continue
             if not isinstance(ctx, dict):               # old format: plain string
@@ -140,14 +141,38 @@ class WordWindow:
                 self.contexts[lemma] = {"text": ctx.get("text", ""), "words": [ctx["word"]]}
  
  
-def tokenize(text):
-    """Yield (lowercase_word, is_proper_noun) tuples using sentence capitalization."""
-    sentences = re.split(r'(?<=[.!?¿¡])\s+', text.strip())
-    for sentence in sentences:
-        words = re.findall(r"[^\W_]+(?:['’-][^\W_]+)*", sentence)
-        for idx, word in enumerate(words):
-            is_proper = idx > 0 and word[0].isupper()
-            yield word.lower(), is_proper
+def load_lemmatizer(language, model_name=None):
+    """Load the spaCy pipeline used for lemmatization (None for 'auto')."""
+    if language == "auto":
+        return None
+    name = model_name or SPACY_MODELS.get(language)
+    if not name:
+        sys.exit(f"No default spaCy model for '{language}': pass --spacy-model")
+    try:
+        return spacy.load(name, exclude=["parser", "ner"])
+    except OSError:
+        sys.exit(f"spaCy model missing. Run: python -m spacy download {name}")
+ 
+ 
+def tokenize(text, nlp=None):
+    """Yield (lowercase_word, lemma, is_proper_noun) tuples.
+ 
+    Proper nouns are detected from sentence capitalization. Lemmas come from
+    spaCy, which reads the whole text so it can use the surrounding words.
+    """
+    tokens = {tok.idx: tok for tok in nlp(text)} if nlp else {}
+    prev_end = None
+    for match in WORD_RE.finditer(text):
+        word = match.group(0)
+        starts_sentence = prev_end is None or bool(
+            re.search(r"[.!?¿¡]\s", text[prev_end:match.start()]))
+        prev_end = match.end()
+ 
+        token = tokens.get(match.start())
+        lemma = word
+        if token is not None and "-" not in word and token.lemma_.strip():
+            lemma = token.lemma_.split()[0]      # "dámelo" -> "dar yo él" -> "dar"
+        yield word.lower(), lemma.lower(), not starts_sentence and word[0].isupper()
  
  
 # --------------------------------------------------------------------------- #
@@ -194,6 +219,8 @@ def main():
                    help="whisper model: tiny, base, small, medium (add .en for English-only)")
     p.add_argument("--language", default="es",
                    help="language code (es, en, de, ...), or 'auto' to detect per chunk")
+    p.add_argument("--spacy-model", default=None,
+                   help="spaCy model for lemmatization (default: the small model for --language)")
     p.add_argument("--out-dir", default="sessions",
                    help="folder where each session's file is written")
     p.add_argument("--resume", metavar="FILE",
@@ -218,6 +245,7 @@ def main():
         if args.language == "auto":
             sys.exit("--zipf-range requires a specific --language (cannot be 'auto')")
  
+    nlp = load_lemmatizer(args.language, args.spacy_model)
     tracker = WordWindow(
         args.context_words,
         args.min_occurrences,
@@ -333,8 +361,8 @@ def main():
         if not text:
             return
  
-        for word, is_proper in tokenize(text):
-            tracker.push(word, is_proper=is_proper)
+        for word, lemma, is_proper in tokenize(text, nlp):
+            tracker.push(word, lemma, is_proper)
         tracker.save(running_path, meta)
  
     def collect(item):
