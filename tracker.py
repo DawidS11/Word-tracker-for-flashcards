@@ -35,6 +35,7 @@ from wordfreq import zipf_frequency
 WHISPER_RATE = 16000
 CHUNK_SECONDS = 30.0   # audio collected before each transcription
 MIN_RMS = 0.002       # chunks quieter than this are treated as silence and skipped
+MIN_FLUSH_SECONDS = 1.0  # don't transcribe less than this when stopping
  
  
 # --------------------------------------------------------------------------- #
@@ -60,6 +61,9 @@ class WordWindow:
                 pass
         return word
  
+    def _exceeds_max(self, count):
+        return self.max_occurrences is not None and count > self.max_occurrences
+ 
     def _is_in_zipf_range(self, lemma):
         if self.zipf_range is None or not self.lang or self.lang == "auto":
             return True
@@ -83,7 +87,7 @@ class WordWindow:
  
         self.counts[center_lemma] += 1
  
-        if self.max_occurrences is not None and self.counts[center_lemma] > self.max_occurrences:
+        if self._exceeds_max(self.counts[center_lemma]):
             del self.counts[center_lemma]
             self.contexts.pop(center_lemma, None)
             self.ignored.add(center_lemma)
@@ -118,27 +122,22 @@ class WordWindow:
         self.ignored.update(data.get("ignored", []))
         for word, count in data.get("counts", {}).items():
             lemma = self._to_lemma(word)
-            if lemma not in self.ignored:
-                exceeds_max = (
-                    self.max_occurrences is not None and count > self.max_occurrences
-                )
-                if exceeds_max or not self._is_in_zipf_range(lemma):
-                    self.ignored.add(lemma)
-                else:
-                    self.counts[lemma] += count
+            if lemma in self.ignored:
+                continue
+            if self._exceeds_max(count) or not self._is_in_zipf_range(lemma):
+                self.ignored.add(lemma)
+            else:
+                self.counts[lemma] += count
         for word, ctx in data.get("contexts", {}).items():
             lemma = self._to_lemma(word)
-            if lemma not in self.ignored and lemma in self.counts:
-                if isinstance(ctx, dict):
-                    if "words" in ctx:
-                        self.contexts[lemma] = ctx
-                    elif "word" in ctx:
-                        self.contexts[lemma] = {
-                            "text": ctx.get("text", ""),
-                            "words": [ctx["word"]],
-                        }
-                else:
-                    self.contexts[lemma] = {"text": ctx, "words": [word]}
+            if lemma in self.ignored or lemma not in self.counts:
+                continue
+            if not isinstance(ctx, dict):               # old format: plain string
+                self.contexts[lemma] = {"text": ctx, "words": [word]}
+            elif "words" in ctx:
+                self.contexts[lemma] = ctx
+            elif "word" in ctx:                         # old format: single word
+                self.contexts[lemma] = {"text": ctx.get("text", ""), "words": [ctx["word"]]}
  
  
 def tokenize(text):
@@ -154,39 +153,14 @@ def tokenize(text):
 # --------------------------------------------------------------------------- #
 # catap buffer handling
 # --------------------------------------------------------------------------- #
-_BYTES_ATTRS = ("data", "audio_data", "samples", "raw", "pcm", "bytes")
- 
- 
 def buffer_to_mono_float32(buf):
-    """Convert a catap AudioBuffer to a mono float32 numpy array.
- 
-    catap's docs say the callback gets an AudioBuffer with copied audio bytes, a
-    frame count and a stream format, and that taps normally deliver float32.
-    They don't name the bytes attribute, so we probe the likely names and fail
-    with a clear message listing what the object really has.
-    """
-    raw = None
-    for name in _BYTES_ATTRS:
-        raw = getattr(buf, name, None)
-        if raw is not None:
-            break
-    if raw is None:
-        attrs = ", ".join(a for a in dir(buf) if not a.startswith("_"))
-        raise RuntimeError(f"Don't know which AudioBuffer attribute holds the samples. "
-                           f"Available: {attrs}")
-    raw = bytes(raw)
-    frames = buf.frame_count
-    if not frames or not raw:
+    """Convert a catap AudioBuffer to a mono float32 numpy array."""
+    if not buf.frame_count or not buf.data:
         return None
- 
-    bytes_per_frame = len(raw) // frames
-    if bytes_per_frame == 4:                # float32 mono (what mono=True should give)
-        return np.frombuffer(raw, dtype="<f4").astype(np.float32)
-    if bytes_per_frame == 8:                # float32 stereo -> average channels
-        return np.frombuffer(raw, dtype="<f4").reshape(-1, 2).mean(axis=1).astype(np.float32)
-    if bytes_per_frame == 2:                # int16 mono
-        return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-    raise RuntimeError(f"Unexpected audio layout: {bytes_per_frame} bytes per frame")
+    fmt = buf.format
+    if not (fmt.is_float and fmt.bits_per_sample == 32 and fmt.num_channels == 1):
+        raise RuntimeError(f"Expected mono float32 audio, got {fmt}")
+    return np.frombuffer(buf.data, dtype="<f4").astype(np.float32)
  
  
 def to_whisper_rate(audio, src_rate):
@@ -249,7 +223,7 @@ def main():
         args.min_occurrences,
         args.max_occurrences,
         lang=args.language,
-        zipf_range=tuple(args.zipf_range) if args.zipf_range else None,
+        zipf_range=args.zipf_range,
     )
     if args.resume:
         tracker.load(args.resume)           # every session otherwise starts empty
@@ -278,8 +252,7 @@ def main():
  
     language = None if args.language == "auto" else args.language
     pieces, buffered, rate = [], 0, None
-    heard_sound, silent_chunks, hinted = False, 0, False
-    min_flush_seconds = 1.0                 # don't transcribe less than this when stopping
+    heard_sound, silent_chunks = False, 0
  
     # One file per run. While running it is called session_<start>_running.json;
     # when the run ends it is renamed to session_<start>_to_<end>.json.
@@ -296,7 +269,7 @@ def main():
         "context_words": args.context_words,
         "min_occurrences": args.min_occurrences,
         "max_occurrences": args.max_occurrences,
-        "zipf_range": list(args.zipf_range) if args.zipf_range else None,
+        "zipf_range": args.zipf_range,
         "resumed_from": args.resume,
     }
  
@@ -335,15 +308,14 @@ def main():
  
     # --- transcribe one block of audio and feed the sliding window -------------
     def process(audio, audio_rate):
-        nonlocal heard_sound, silent_chunks, hinted
+        nonlocal heard_sound, silent_chunks
         rms = float(np.sqrt(np.mean(audio ** 2)))
         if rms < MIN_RMS:
             if not heard_sound:
                 silent_chunks += 1
-                if silent_chunks == 2 and not hinted:
+                if silent_chunks == 2:
                     print("(still silent: is audio playing? If so, " + PERMISSION_HINT + ")",
                           file=sys.stderr)
-                    hinted = True
             return
         heard_sound = True
  
@@ -360,10 +332,16 @@ def main():
                   "use a smaller --model)", file=sys.stderr)
         if not text:
             return
-
+ 
         for word, is_proper in tokenize(text):
             tracker.push(word, is_proper=is_proper)
         tracker.save(running_path, meta)
+ 
+    def collect(item):
+        nonlocal rate, buffered
+        rate, samples = item
+        pieces.append(samples)
+        buffered += len(samples)
  
     session.start()
     if sys.stdin.isatty():
@@ -385,9 +363,7 @@ def main():
             if item is None:
                 break
  
-            rate, samples = item
-            pieces.append(samples)
-            buffered += len(samples)
+            collect(item)
             if buffered >= int(rate * CHUNK_SECONDS):
                 process(np.concatenate(pieces), rate)
                 pieces, buffered = [], 0
@@ -402,10 +378,8 @@ def main():
                 break
             if item is None:
                 break
-            rate, samples = item
-            pieces.append(samples)
-            buffered += len(samples)
-        if rate and buffered >= int(rate * min_flush_seconds):
+            collect(item)
+        if rate and buffered >= int(rate * MIN_FLUSH_SECONDS):
             print(f"Transcribing the last {buffered / rate:.0f}s of audio...")
             process(np.concatenate(pieces), rate)
     except KeyboardInterrupt:
@@ -423,7 +397,7 @@ def main():
         print(f"Error in audio callback: {e}", file=sys.stderr)
     if getattr(session, "captured_only_silence", False):
         print(PERMISSION_HINT, file=sys.stderr)
-
+ 
     print(f"\nSession saved to {final_path}")
  
  
